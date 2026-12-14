@@ -970,8 +970,7 @@ function doLogin(){
     localStorage.setItem(LS.login, PASS_HASH);
     document.getElementById('loginScreen').style.display='none';
     document.getElementById('appMain').style.display='flex';
-    loadUserData();
-    render();
+    bootApp();
   } else {
     document.getElementById('loginErr').textContent='비밀번호가 올바르지 않습니다.';
     document.getElementById('pwInput').value='';
@@ -986,8 +985,7 @@ window.addEventListener('DOMContentLoaded',()=>{
   if(localStorage.getItem(LS.login)===PASS_HASH){
     document.getElementById('loginScreen').style.display='none';
     document.getElementById('appMain').style.display='flex';
-    loadUserData();
-    render();
+    bootApp();
   }
 });
 
@@ -1008,8 +1006,6 @@ function getDefaultTiers(pn){
 function loadUserData(){
   try{ tierStore = JSON.parse(localStorage.getItem(LS.tier)||'{}'); }catch(e){}
   try{ memoStore = JSON.parse(localStorage.getItem(LS.memo)||'{}'); }catch(e){}
-  try{ photoStore = JSON.parse(localStorage.getItem(LS.photo)||'{}'); }catch(e){}
-  try{ drawStore = JSON.parse(localStorage.getItem(LS.draw)||'{}'); }catch(e){}
   try{ aliasStore = JSON.parse(localStorage.getItem(LS.alias)||'{}'); }catch(e){}
   loadPriceEdits();
   loadLabels();
@@ -1031,7 +1027,68 @@ function loadUserData(){
   const etcEl = document.getElementById('cnt-etc');
   if(etcEl) etcEl.textContent = etcCount;
 }
+// ── 사진·도면은 용량이 큰 IndexedDB에 저장 (localStorage 5MB 한도 회피) ──
+const IDB_NAME='jf_heavy_db', IDB_STORE='kv';
+let _idbOk=true;
+function idbOpen(){
+  return new Promise((resolve,reject)=>{
+    if(!window.indexedDB){ reject(new Error('no idb')); return; }
+    const r=indexedDB.open(IDB_NAME,1);
+    r.onupgradeneeded=()=>{ r.result.createObjectStore(IDB_STORE); };
+    r.onsuccess=()=>resolve(r.result);
+    r.onerror=()=>reject(r.error);
+  });
+}
+async function idbGet(key){
+  const db=await idbOpen();
+  return new Promise((resolve,reject)=>{
+    const rq=db.transaction(IDB_STORE,'readonly').objectStore(IDB_STORE).get(key);
+    rq.onsuccess=()=>resolve(rq.result); rq.onerror=()=>reject(rq.error);
+  });
+}
+async function idbSet(key,val){
+  const db=await idbOpen();
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction(IDB_STORE,'readwrite');
+    tx.objectStore(IDB_STORE).put(val,key);
+    tx.oncomplete=()=>resolve(); tx.onerror=()=>reject(tx.error); tx.onabort=()=>reject(tx.error);
+  });
+}
+function isHeavyKey(key){ return key===LS.photo || key===LS.draw; }
+async function loadHeavyStores(){
+  // 1) 기존 localStorage의 사진/도면을 IndexedDB로 이전 (한 번만)
+  for(const [key,assign] of [[LS.photo,v=>{photoStore=v;}],[LS.draw,v=>{drawStore=v;}]]){
+    try{
+      const old=localStorage.getItem(key);
+      let cur=await idbGet(key);
+      if(old && !cur){
+        cur=JSON.parse(old);
+        await idbSet(key,cur);            // 먼저 안전하게 복사
+        localStorage.removeItem(key);     // 복사 성공 후에만 삭제
+      } else if(old && cur){
+        localStorage.removeItem(key);     // 이미 이전됨
+      }
+      assign(cur||{});
+    }catch(e){
+      console.error('IndexedDB 사용 불가, localStorage로 대체:', e);
+      _idbOk=false;
+      try{ assign(JSON.parse(localStorage.getItem(key)||'{}')); }catch(_){ assign({}); }
+    }
+  }
+}
+async function bootApp(){
+  await loadHeavyStores();
+  loadUserData();
+  render();
+}
 function save(key,obj){
+  if(isHeavyKey(key) && _idbOk){
+    idbSet(key,obj).catch(e=>{
+      console.error('IndexedDB 저장 실패:', key, e);
+      alert('⚠️ 사진/도면 저장에 실패했습니다. 브라우저 저장공간 설정을 확인해주세요.');
+    });
+    return;
+  }
   try{
     localStorage.setItem(key,JSON.stringify(obj));
   }catch(e){
@@ -3158,7 +3215,7 @@ async function compressExistingPhotos(){
   if(photoCount===0){ alert('압축할 사진이 없습니다.'); return; }
   if(!confirm(`저장된 사진 ${photoCount}장을 압축합니다 (최대 1000px, 화질 72%). 원본보다 화질이 낮아질 수 있어요. 계속할까요?`)) return;
 
-  const beforeSize=new Blob([localStorage.getItem(LS.photo)||'']).size;
+  const beforeSize=new Blob([JSON.stringify(photoStore)]).size;
   for(const pn of pns){
     const arr=photoStore[pn];
     for(let i=0;i<arr.length;i++){
@@ -3166,7 +3223,7 @@ async function compressExistingPhotos(){
     }
   }
   save(LS.photo,photoStore);
-  const afterSize=new Blob([localStorage.getItem(LS.photo)||'']).size;
+  const afterSize=new Blob([JSON.stringify(photoStore)]).size;
   alert(`완료! ${(beforeSize/1024/1024).toFixed(2)}MB → ${(afterSize/1024/1024).toFixed(2)}MB로 줄었습니다.`);
   checkStorageUsage();
 }
@@ -3180,12 +3237,19 @@ function checkStorageUsage(){
     total += sizeKB;
     breakdown.push({k, sizeKB});
   }
+  const lsTotal = total;
+  const idbItems = [['사진(IndexedDB)',photoStore],['도면(IndexedDB)',drawStore]];
+  let idbKB = 0;
+  if(_idbOk){
+    idbItems.forEach(([k,v])=>{ const kb=new Blob([JSON.stringify(v||{})]).size/1024; idbKB+=kb; breakdown.push({k,sizeKB:kb,idb:true}); });
+  }
   breakdown.sort((a,b)=>b.sizeKB-a.sizeKB);
+  total = lsTotal;
   const totalMB = (total/1024).toFixed(2);
-  const rows = breakdown.slice(0,8).map(b => `${b.k}: ${b.sizeKB.toFixed(0)}KB`).join('\n');
+  const rows = breakdown.slice(0,10).map(b => `${b.k}: ${b.sizeKB.toFixed(0)}KB`).join('\n');
   const el = document.getElementById('storageUsageResult');
   const warn = total > 4500 ? '⚠️ 저장공간이 거의 찼습니다! 사진을 정리해주세요.\n\n' : '';
-  el.innerHTML = `<b>현재 사용량: 약 ${totalMB}MB</b> (브라우저 한도 보통 5~10MB)<br><pre style="white-space:pre-wrap;font-size:10px;margin-top:6px">${warn}${rows}</pre>`;
+  el.innerHTML = `<b>일반 저장소 사용량: 약 ${totalMB}MB</b> (한도 보통 5~10MB) · 사진/도면은 별도 대용량 저장소 약 ${(idbKB/1024).toFixed(2)}MB<br><pre style="white-space:pre-wrap;font-size:10px;margin-top:6px">${warn}${rows}</pre>`;
 }
 
 function importCustPricing(){
@@ -3200,8 +3264,8 @@ function importCustPricing(){
       const existing = custPriceStore[pn].find(c => c.name === entry.name);
       if(existing){
         existing.price = entry.price;
-        existing.maker = entry.maker;
-        existing.makerPrice = entry.makerPrice;
+        if(entry.maker!==undefined) existing.maker = entry.maker;
+        if(entry.makerPrice!==undefined) existing.makerPrice = entry.makerPrice;
         updated++;
       } else {
         custPriceStore[pn].push({ name: entry.name, price: entry.price, maker: entry.maker, makerPrice: entry.makerPrice });
